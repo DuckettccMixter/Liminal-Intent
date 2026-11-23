@@ -11,6 +11,7 @@ pulsaret oscillator with a formant-locked secondary carrier.
 - **Oversample**: 1x, 2x, 4x (half-band decimation).
 - **Sync**: a rising edge through 0 V restarts the waveform; unpatched, the oscillator runs free.
 - **Out**: up to 16 channels (follows V/OCT), strictly within ±5 V.
+- **Track**: Formant will be pitch-tracked instead of fixed with this switch set to on
 
 ## Building
 From the MSYS2 MinGW 64-bit shell (Windows) or a normal shell (Linux/macOS), with the
