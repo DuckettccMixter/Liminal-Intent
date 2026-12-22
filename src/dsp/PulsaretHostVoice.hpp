@@ -23,6 +23,7 @@
 //   Formant tracking (optional): the formant is transposed with the note, i.e. multiplied by
 //           fundamental / referenceHz. At the reference pitch it equals the untracked formant.
 #include "PulsaretPDCore.hpp"
+#include "PulsaretSync.hpp"
 
 namespace pulsaret::host {
 
@@ -61,6 +62,8 @@ public:
         core_.prepare(sampleRate);                  // 10 Hz per-voice DC blocker (core default)
         params_.voiceCeiling = kStrictCeiling;
         syncHigh_ = false;
+        sampleRate_ = (sampleRate > 8000.0f) ? sampleRate : 48000.0f;
+        sync_.prepare(sampleRate_);
         clampedSamples_ = 0;
     }
 
@@ -92,6 +95,35 @@ public:
             syncHigh_ = syncHigh;
             if (syncHigh) core_.setVoicePhaseOffset(0, 0.0f);   // rising edge: restart the waveform
         }
+        setParams(fundamentalHz, formantHz, distortion, mix, duty);
+        return finish(core_.processVoiceSample(0, params_, oversample_));
+    }
+
+    // Same as process(), with the improved sync. syncVolts is the raw sync signal.
+    //  - One restart per cycle of the sync signal (PulsaretSync.hpp), at its exact time.
+    //  - The interrupted grain fades out over up to 0.5 ms instead of being cut.
+    //  - When sync runs faster than the oscillator's own pitch, the grain is shortened to fit
+    //    the sync cycle. Otherwise the window would be restarted before it opens (thin, quiet).
+    float processSynced(float fundamentalHz, float formantHz, float distortion, float mix, float duty,
+                        float syncVolts) noexcept {
+        const float at = sync_.process(syncVolts);
+        setParams(fundamentalHz, formantHz, distortion, mix, duty);
+        const float period = sync_.periodSamples();
+        const float syncHz = sampleRate_ / period;
+        if (syncHz > params_.fundamentalHz) params_.fundamentalHz = (syncHz < 20000.0f) ? syncHz : 20000.0f;
+        float fade = kSyncFadeSeconds;
+        if (fade > 0.5f / syncHz) fade = 0.5f / syncHz;
+        return finish(core_.processVoiceSampleSync(0, params_, oversample_, at, fade));
+    }
+    void resetSync() noexcept { sync_.reset(); core_.cancelSyncFade(0); syncHigh_ = false; }
+
+    // Diagnostics for tests: how many output samples the safety clamp has touched.
+    unsigned long long clampedSamples() const noexcept { return clampedSamples_; }
+
+private:
+    static constexpr float kSyncFadeSeconds = 0.0005f;
+
+    void setParams(float fundamentalHz, float formantHz, float distortion, float mix, float duty) noexcept {
         params_.fundamentalHz  = finiteClamp(fundamentalHz, 0.01f, 20000.0f, 440.0f);
         float fHz = formantHz;
         if (trackFormant_) fHz *= params_.fundamentalHz / trackReferenceHz_;
@@ -99,19 +131,16 @@ public:
         params_.pdDistortion   = finiteClamp(distortion, 0.0f, 1.0f, 0.5f);
         params_.secondaryPdMix = finiteClamp(mix, 0.0f, 1.0f, 0.0f);
         params_.pulsaretDuty   = finiteClamp(duty, 0.0f, 1.0f, 1.0f);
+    }
 
-        const float y = core_.processVoiceSample(0, params_, oversample_)
-                      * dutyCompensation(params_.pulsaretDuty, windowIndex_);
+    float finish(float raw) noexcept {
+        const float y = raw * dutyCompensation(params_.pulsaretDuty, windowIndex_);
         if (y > 1.0f)   { ++clampedSamples_; return 1.0f; }
         if (y < -1.0f)  { ++clampedSamples_; return -1.0f; }
         if (!(y == y))  { ++clampedSamples_; return 0.0f; }     // never emit NaN
         return y;
     }
 
-    // Diagnostics for tests: how many output samples the safety clamp has touched.
-    unsigned long long clampedSamples() const noexcept { return clampedSamples_; }
-
-private:
     static float finiteClamp(float v, float lo, float hi, float ifNaN) noexcept {
         if (!(v == v)) return ifNaN;
         return (v < lo) ? lo : (v > hi ? hi : v);
@@ -120,6 +149,8 @@ private:
     dsp::PulsaretPDCore<1> core_;
     dsp::VoiceParameters   params_{};
     dsp::OversampleFactor  oversample_{dsp::OversampleFactor::Halfband_4x};
+    SyncDetector sync_;
+    float sampleRate_{48000.0f};
     bool  syncHigh_{false};
     int   windowIndex_{1};
     bool  trackFormant_{false};

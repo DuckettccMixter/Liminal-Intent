@@ -386,6 +386,7 @@ public:
             dcb.reset();
             dcb.setCutoff(dcBlockHz_, sampleRate_);
         }
+        syncFade_.fill(SyncFade{});
         busDcBlocker_.reset();
         busDcBlocker_.setCutoff(dcBlockHz_, sampleRate_);
         mixLimiter_.reset();
@@ -473,6 +474,60 @@ public:
 
         return out * sp.ceiling;
     }
+
+    // One sub-sample of a voice whose waveform may be restarted by sync (see processVoiceSampleSync).
+    // While a fade is running, the cut-off grain continues and is crossfaded into the new one.
+    float synthesizeSubSampleSync(size_t v, const SubParams& sp) noexcept {
+        const float main = synthesizeSubSample(v, sp);
+        SyncFade& f = syncFade_[v];
+        if (f.pos >= 1.0f) return main;
+        // The raised cosine makes the splice continuous in value and slope.
+        const float wOld = 0.5f + 0.5f * std::cos(std::numbers::pi_v<float> * f.pos);
+        const float keep = primaryPhase_[v];
+        primaryPhase_[v] = f.phase;
+        const float old = synthesizeSubSample(v, sp);
+        f.phase = primaryPhase_[v];
+        primaryPhase_[v] = keep;
+        f.pos += f.step;
+        return main + wOld * old;       // the new grain has its own fade-in: its window starts at 0
+    }
+
+    // Like processVoiceSample, with a sync restart inside the sample.
+    // resetAt : -1 = no restart; 0..1 = position of the sync edge between the previous output
+    //           sample and this one. The waveform restarts at that point in time, not at the
+    //           next whole sample, so the restart rate is exactly the sync rate.
+    // fadeSeconds : how long the interrupted grain takes to fade out (0 = hard cut).
+    float processVoiceSampleSync(size_t v, const VoiceParameters& p, OversampleFactor os,
+                                 float resetAt, float fadeSeconds) noexcept {
+        const int m = static_cast<int>(os);
+        const float rate = sampleRate_ * static_cast<float>(m);
+        const SubParams sp = makeSubParams(p, rate);
+        float sub[4]{};
+        bool pending = resetAt >= 0.0f;
+        const float edge = resetAt * static_cast<float>(m);
+        for (int k = 0; k < m; ++k) {
+            if (pending && (static_cast<float>(k) >= edge || k == m - 1)) {
+                pending = false;
+                const float late = std::max(0.0f, static_cast<float>(k) - edge) * sp.dt;
+                SyncFade& f = syncFade_[v];
+                f.phase = primaryPhase_[v];
+                f.step = (fadeSeconds > 0.0f) ? 1.0f / std::max(1.0f, fadeSeconds * rate) : 1.0f;
+                f.pos = (fadeSeconds > 0.0f) ? 0.0f : 1.0f;
+                primaryPhase_[v] = late - std::floor(late);
+            }
+            sub[k] = synthesizeSubSampleSync(v, sp);
+        }
+        float y = sub[0];
+        if (m == 2) y = decimStage1_[v].process2To1(sub[0], sub[1]);
+        if (m == 4) {
+            const float a = decimStage1_[v].process2To1(sub[0], sub[1]);
+            const float b = decimStage1_[v].process2To1(sub[2], sub[3]);
+            y = decimStage2_[v].process2To1(a, b);
+        }
+        return dcBlockers_[v].process(y);
+    }
+
+    void cancelSyncFade(size_t v) noexcept { if (v < MaxPolyphony) syncFade_[v] = SyncFade{}; }
 
     // Kept for API compatibility: one sub-sample with parameters computed on the spot.
     float synthesizeSubSample(size_t voiceIdx, const VoiceParameters& p, float oversampledRate) noexcept {
@@ -680,7 +735,9 @@ public:
 private:
     float sampleRate_{48000.0f};
     float dcBlockHz_{10.0f};
+    struct SyncFade { float phase{0.0f}, pos{1.0f}, step{1.0f}; };   // pos >= 1: no fade running
     std::array<float, MaxPolyphony> primaryPhase_{};
+    std::array<SyncFade, MaxPolyphony> syncFade_{};
     std::array<HalfbandDecimator2x, MaxPolyphony> decimStage1_{};
     std::array<HalfbandDecimator2x, MaxPolyphony> decimStage2_{};
     std::array<DCBlocker1P, MaxPolyphony> dcBlockers_{};
